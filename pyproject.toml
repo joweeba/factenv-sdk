@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "factenv-sdk"
+version = "0.3.0"
+description = "Python client for the factenv grading service (world-knowledge app-building RL environment)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = ["httpx>=0.25,<1"]
+classifiers = ["Programming Language :: Python :: 3", "License :: OSI Approved :: MIT License", "Typing :: Typed"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+factenv = "factenv_sdk.cli:main"
+factenv-driver = "factenv_sdk.driver:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+factenv_sdk = ["py.typed"]
