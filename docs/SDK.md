@@ -57,9 +57,9 @@ for t in env.tasks():
     print(t.task_id, t.kind, t.title)
 
 ep = env.reset("vat-invoice-builder")             # start an episode
-print(ep.prompt)                                  # give this to your coding agent, in an empty directory
+print(ep.prompt)                                  # give this to your coding agent
 
-# ... your agent builds the app in ./workdir ...
+# ... create ./workdir with `git init workdir`, then your agent builds the app in it ...
 
 result = env.grade("./workdir", episode_id=ep.episode_id)
 print(result.reward, result.passed)               # e.g. 0.93 False
@@ -74,6 +74,8 @@ for issue in result.issues[:5]:
 - a path to a `.tar.gz`, `.tgz` or `.tar`;
 - raw archive **bytes**;
 - a `sha256:` reference returned by `upload()`.
+
+**Start each agent in a new, empty git repository.** Every prompt ends with "commit everything to git. The repository is already initialised.", so run `git init` in the working directory before the agent starts; otherwise the agent may stop on the missing repository or spend its turn creating one. The grader ignores `.git`, so the commit history isn't graded.
 
 ## 4. Concepts
 
@@ -123,6 +125,26 @@ With a trace in the supported event format (see `process` in [RESULT_SCHEMA.md](
 | `facts` | accuracy × coverage | Only the facts. |
 | `strict` | 1 if every graded value is right and the app works, else 0 | Pass/fail evaluation. |
 
+**What the reward measures.** The reward is about facts:
+
+- every value in the task's data files is checked against ground truth (accuracy and coverage);
+- the grader opens the running app and checks that those facts are actually shown (visibility);
+- the agent's own tests must pass (tests).
+
+It does not check that each feature behaves as the prompt describes. For example, a holiday planner with all the right holidays scores 1.0 even if its suggested leave plan isn't the best one. If behaviour matters for your training, add your own checks and combine them with the reward.
+
+**How many tasks to run.** A single episode tells you little. Tasks differ a lot in how hard they are for a given agent:
+
+- Some can be built correctly from memory or calculation. A strong agent scores 1.0 on them every time, so they give no learning signal.
+- Others depend on facts that change, such as tax rates, exchange-rate policy or office holders. These separate agents clearly.
+
+Before training:
+
+1. Run a pilot: 3 to 5 episodes per task with your current agent. `env.reset_batch(split="dynamic", repeats=3)` starts them, and a batch (section 6) grades them.
+2. Look at the spread of rewards per task. Drop or down-weight tasks where every run scores 1.0, or every run scores near 0.
+3. Train on many different tasks rather than many repeats of a few. The `dynamic` split grows over time; `reset(split="dynamic", index=n)` walks through it in order.
+4. Keep a separate split, such as `static`, for evaluation.
+
 **Grading is deterministic.** The same archive graded against the same task version gets the same reward.
 
 ## 5. An RL rollout loop
@@ -134,7 +156,7 @@ env = FactEnv()
 
 def rollout(policy, task_id=None, split="dynamic", seed=None):
     ep = env.reset(task_id, split=None if task_id else split, seed=seed)
-    workdir = policy.run(ep.prompt, nudge=ep.nudge)          # your agent; returns its output directory
+    workdir = policy.run(ep.prompt, nudge=ep.nudge)          # your agent, started in a new `git init` directory; returns it
     r = env.grade(workdir, episode_id=ep.episode_id,
                   metadata={"model": policy.name, "run": policy.run_id})
     if r.reward is None:                                     # service-side failure, not your agent's fault
@@ -217,6 +239,7 @@ API errors carry `.status`, `.detail`, `.method` and `.path`.
 factenv health
 factenv tasks --split dynamic
 factenv prompt vat-invoice-builder > prompt.md
+git init workdir                  # then run your agent in ./workdir with prompt.md
 factenv grade vat-invoice-builder ./workdir --summary
 factenv batch runs/*.tar.gz --task vat-invoice-builder --out results.jsonl
 factenv result res_0123456789abcdef0123
