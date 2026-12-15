@@ -196,6 +196,7 @@ Every SDK exception subclasses `factenv_sdk.FactEnvError`:
 | `BadRequestError` (400/422) | Not a gzip/tar archive, an unsafe archive (links, `..` paths), an unknown `task_id`, a bad option. |
 | `PayloadTooLargeError` (413) | The archive is over the upload limit (512 MB). |
 | `NotFoundError` (404) | Unknown result, batch or artifact. |
+| `RateLimitError` (429) | More than 10 of your token's requests were in flight at once, and the slot didn't free up within the call's timeout. |
 | `ServerError` (5xx) | The service or its proxy failed. |
 | `TransportError` | Couldn't connect, TLS failure or timeout, after retries. |
 | `GradingTimeout` | `wait_batch` gave up. The batch keeps running; call `wait_batch` again. |
@@ -206,6 +207,7 @@ API errors carry `.status`, `.detail`, `.method` and `.path`.
 
 - Calls that are safe to repeat (all `GET`s and `upload`) are retried on connection errors and 502/503/504, with exponential backoff and jitter, `max_retries` times (default 3).
 - `grade`, `step`, `reset` and `submit_batch` are retried only when the connection was never established, so a build is never graded twice by accident.
+- **429 (too many requests in flight)** is retried on every call, including `grade`, because the service refuses it before doing anything. The client waits for the server's `Retry-After` (at least 1 s, growing to 5 s, honouring a longer `Retry-After` up to 60 s) and keeps trying until the call's own timeout is used up; then it raises `RateLimitError`. These retries don't count against `max_retries`; `max_retries=0` turns them off as well.
 
 **Timeouts.** `FactEnv(timeout=60, grade_timeout=1500)`: ordinary calls get 60 s; `grade` and `step` get 25 minutes, which is above the server's 20-minute cap per grading.
 
@@ -248,7 +250,9 @@ The builds it submits are tiny synthetic ones made for the purpose. It never cha
 
 ## 11. API reference
 
-`FactEnv(base_url=None, token=None, *, timeout=60, grade_timeout=1500, max_retries=3, verify=True, http_client=None)`
+`FactEnv(base_url=None, token=None, *, timeout=60, grade_timeout=1500, max_retries=3, verify=True, http_client=None, max_inflight=10)`
+
+`max_inflight` caps the requests one `FactEnv` instance sends at once; calls from further threads wait in the client for a free slot, but no longer than the call's own timeout (then `RateLimitError`). Set it to 0 for no local cap.
 
 | Method | Returns |
 |---|---|
@@ -283,7 +287,8 @@ Notes:
 - **Batch size:** up to 500 items per batch and 1,000 episodes per `reset_batch`; split larger runs.
 - **What your build may do while graded:** its tests get 180 s, each CLI command or API server start 30 s, about 3 GB of memory, 256 processes and 256 MB per file, and only the first 8 MB of output is read. A build that exceeds these is stopped, and the check that ran it fails.
 - **`status` values:** `graded` (reward is meaningful), `rejected` (the archive could not be used: fix the build or packaging; retrying won't help), `error` (the grader failed: retry later).
-- **Concurrency:** the service grades a few builds at a time and queues the rest. For more than about 4 at once, use batches rather than many parallel `grade()` calls; parallel calls work, but wait in the same queue.
+- **Requests in flight:** at most 10 per token at a time; the 11th gets HTTP 429 with `Retry-After`. A request counts until the service has finished with it, so a synchronous `grade()` or `step()` holds its slot for the whole grading, even if you disconnect. WebSocket sessions are counted separately, also 10 per token. The SDK keeps one `FactEnv` within the limit by itself (`max_inflight=10`). If several processes share a token, they share the 10 slots, and the SDK retries 429s for them.
+- **Concurrency:** the service grades a few builds at a time and queues the rest. For more than about 4 at once, use batches rather than many parallel `grade()` calls: a batch is one short request however many items it has, while 10 parallel `grade()` calls use up all your slots, so even `result()` and polling wait for one to finish.
 - **Synchronous calls:** a single grading is capped at 20 minutes on the server.
 - **Versioning:**
   - `result["env"]["version"]` and `result["env"]["truth_as_of"]` identify what graded a build.

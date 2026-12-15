@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
@@ -11,7 +12,7 @@ import httpx
 
 from . import __version__
 from ._archive import read_submission
-from ._errors import APIError, GradingTimeout, TransportError, from_status
+from ._errors import APIError, GradingTimeout, RateLimitError, TransportError, from_status
 from ._models import Batch, Episode, Result, Task
 
 Submission = Union[str, "os.PathLike[str]", bytes]
@@ -32,7 +33,7 @@ class FactEnv:
 
     def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None, *, timeout: float = 60.0,
                  grade_timeout: float = 1500.0, max_retries: int = 3, verify: Union[bool, str] = True,
-                 http_client: Optional[httpx.Client] = None):
+                 http_client: Optional[httpx.Client] = None, max_inflight: int = 10):
         """
         base_url:      service root, e.g. https://34-1-2-3.sslip.io (default: $FACTENV_URL)
         token:         bearer token issued to you (default: $FACTENV_TOKEN)
@@ -40,6 +41,10 @@ class FactEnv:
         grade_timeout: seconds for the synchronous grade()/step() calls (the server allows up to 20 minutes)
         max_retries:   retries for connection failures and 502/503/504 on calls that are safe to repeat
         verify:        TLS verification (True, False, or a CA bundle path)
+        max_inflight:  requests this instance sends at once (the service allows 10 per token); extra calls from other
+                       threads wait here for a free slot, within the call's timeout (else RateLimitError). 0 = no local cap. A 429 (the token's other users filled the
+                       service's slots) is retried on every call, after Retry-After, until the call's own timeout is
+                       used up; it does not count against max_retries. max_retries=0 turns that off too.
         """
         url = base_url or os.environ.get("FACTENV_URL")
         if not url:
@@ -47,6 +52,8 @@ class FactEnv:
         self.base_url = url.rstrip("/")
         self.token = token if token is not None else os.environ.get("FACTENV_TOKEN")
         self.timeout, self.grade_timeout, self.max_retries = timeout, grade_timeout, max_retries
+        self._cap = max_inflight
+        self._slots = threading.BoundedSemaphore(max_inflight) if max_inflight and max_inflight > 0 else None
         headers = {"user-agent": f"factenv-sdk/{__version__}", "accept": "application/json"}
         if self.token:
             headers["authorization"] = f"Bearer {self.token}"
@@ -67,12 +74,26 @@ class FactEnv:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _send(self, method: str, path: str, deadline: float, **kw) -> httpx.Response:
+        if self._slots is None:
+            return self._http.request(method, path, **kw)
+        if not self._slots.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise RateLimitError(429, f"no free slot in this client within the call's timeout: {self._cap} requests "
+                                      "of this FactEnv are already in flight", method, path)
+        try:
+            return self._http.request(method, path, **kw)
+        finally:
+            self._slots.release()
+
     def _request(self, method: str, path: str, *, idempotent: bool, timeout: Optional[float] = None, **kw) -> httpx.Response:
-        """Send with retries. Non-idempotent calls are retried only when the connection was never established."""
-        attempt = 0
+        """Send with retries. Non-idempotent calls are retried only when the connection was never established, or on
+        429, which the service sends before doing anything. 429 retries have their own budget: the call's timeout."""
+        attempt, limited = 0, 0
+        budget = timeout or self.timeout
+        deadline = time.monotonic() + budget
         while True:
             try:
-                r = self._http.request(method, path, timeout=timeout or self.timeout, **kw)
+                r = self._send(method, path, deadline, timeout=budget, **kw)
             except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                 err: Exception = e
                 retry = True
@@ -81,10 +102,17 @@ class FactEnv:
             else:
                 if r.status_code < 400:
                     return r
-                if r.status_code in _RETRY_STATUS and idempotent and attempt < self.max_retries:
-                    err, retry = from_status(r.status_code, _detail(r), method, path), True
-                else:
-                    raise from_status(r.status_code, _detail(r), method, path)
+                err = from_status(r.status_code, _detail(r), method, path)
+                if r.status_code == 429 and self.max_retries > 0:
+                    limited += 1
+                    wait = max(_retry_after(r) or 1.0, min(5.0, 1.25 ** (limited - 1))) + random.random()
+                    if time.monotonic() + wait > deadline:
+                        raise err
+                    time.sleep(wait)
+                    continue
+                if not (r.status_code in _RETRY_STATUS and idempotent):
+                    raise err
+                retry = True
             if not retry or attempt >= self.max_retries:
                 if isinstance(err, APIError):
                     raise err
@@ -220,9 +248,15 @@ class FactEnv:
 
     def wait_batch(self, batch_id: str, *, poll_interval: float = 5.0, timeout: float = 7200.0, on_progress=None) -> Batch:
         """Poll until every item is graded (or failed). Raises GradingTimeout after `timeout` seconds."""
-        t0 = time.monotonic()
+        t0, b = time.monotonic(), None
         while True:
-            b = self.batch(batch_id)
+            try:
+                b = self.batch(batch_id)
+            except RateLimitError:  # every slot busy (e.g. long grade() calls in other threads): keep polling
+                if time.monotonic() - t0 > timeout:
+                    raise GradingTimeout(f"batch {batch_id} not done after {timeout:.0f}s", last=None)
+                time.sleep(poll_interval)
+                continue
             if on_progress:
                 on_progress(b)
             if b.done:
@@ -246,6 +280,14 @@ class FactEnv:
 def _check_profile(p: str) -> None:
     if p not in REWARD_PROFILES:
         raise ValueError(f"reward_profile must be one of {REWARD_PROFILES}")
+
+
+def _retry_after(r: httpx.Response) -> Optional[float]:
+    """Seconds from a numeric Retry-After header (capped at 60), else None."""
+    try:
+        return min(60.0, max(0.0, float(r.headers.get("retry-after", ""))))
+    except ValueError:
+        return None
 
 
 def _detail(r: httpx.Response) -> Any:

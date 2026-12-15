@@ -6,8 +6,8 @@ import tarfile
 import httpx
 import pytest
 
-from factenv_sdk import (AuthenticationError, BadRequestError, FactEnv, PermissionDeniedError, ServerError,
-                         TransportError, pack_dir)
+from factenv_sdk import (AuthenticationError, BadRequestError, FactEnv, PermissionDeniedError, RateLimitError,
+                         ServerError, TransportError, pack_dir)
 
 CATALOG = {"version": "0.3.0", "truth_as_of": "2026-12-03", "splits": {"all": ["a", "b"], "static": ["a"], "dynamic": ["b"]},
            "reward_profiles": {}, "tasks": [{"task_id": "a", "title": "A", "data_files": [{"path": "data/a.json"}]},
@@ -64,6 +64,101 @@ def test_grade_is_not_retried_after_a_502(monkeypatch):
     with pytest.raises(ServerError):
         make(h).grade(b"\x1f\x8b", task_id="a")
     assert n["c"] == 1  # grading is not idempotent: never sent twice
+
+
+def test_429_is_retried_after_retry_after_even_for_grade(monkeypatch):
+    slept = []
+    monkeypatch.setattr("time.sleep", slept.append)
+    n = {"c": 0}
+
+    def h(req):
+        n["c"] += 1
+        if n["c"] < 3:
+            return httpx.Response(429, headers={"retry-after": "2"}, json={"detail": "too many requests in flight"})
+        return httpx.Response(200, json=RESULT)
+    assert make(h).grade(b"\x1f\x8b", task_id="a").reward == 0.5
+    assert n["c"] == 3  # refused before any work, so even grading is resent
+    assert len(slept) == 2 and all(s >= 2 for s in slept)
+
+
+def test_429_retries_until_the_calls_timeout_then_raises(monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("time.monotonic", lambda: clock["t"])
+    monkeypatch.setattr("time.sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+    n = {"c": 0}
+
+    def h(req):
+        n["c"] += 1
+        return httpx.Response(429, headers={"retry-after": "1"}, json={"detail": "too many requests in flight"})
+    with pytest.raises(RateLimitError) as ei:
+        make(h, timeout=30).reset("a")
+    assert ei.value.status == 429
+    assert 5 <= n["c"] <= 30 and clock["t"] - 1000.0 <= 30  # kept trying for the call's timeout, no longer
+    n["c"] = 0
+    with pytest.raises(RateLimitError):
+        make(h, max_retries=0).reset("a")
+    assert n["c"] == 1  # max_retries=0: no retries at all
+
+
+def test_max_inflight_caps_concurrent_requests_per_instance():
+    import threading
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+    lock, now, peak = threading.Lock(), {"n": 0}, {"n": 0}
+
+    def h(req):
+        with lock:
+            now["n"] += 1
+            peak["n"] = max(peak["n"], now["n"])
+        _t.sleep(0.05)
+        with lock:
+            now["n"] -= 1
+        return httpx.Response(200, json=RESULT)
+    env = make(h)  # default max_inflight=10
+    with ThreadPoolExecutor(25) as ex:
+        assert all(r.reward == 0.5 for r in ex.map(lambda _: env.result("res_1"), range(50)))
+    assert peak["n"] == 10
+    peak["n"] = 0
+    env = make(h, max_inflight=3)
+    with ThreadPoolExecutor(10) as ex:
+        list(ex.map(lambda _: env.result("res_1"), range(20)))
+    assert peak["n"] == 3
+
+
+def test_waiting_for_a_local_slot_respects_the_calls_timeout():
+    import threading
+    import time as _t
+    release = threading.Event()
+
+    def h(req):
+        if req.url.path.endswith("slow"):
+            release.wait(5)
+        return httpx.Response(200, json=RESULT)
+    env = make(h, max_inflight=1)
+    t = threading.Thread(target=lambda: env.result("slow"))
+    t.start()
+    _t.sleep(0.1)
+    t0 = _t.monotonic()
+    with pytest.raises(RateLimitError) as ei:
+        env._request("GET", "/factenv/results/res_1", idempotent=True, timeout=0.3)
+    assert 0.25 <= _t.monotonic() - t0 < 2 and "no free slot" in str(ei.value)
+    release.set()
+    t.join()
+    assert env.result("res_1").reward == 0.5  # the slot came back
+
+
+def test_wait_batch_keeps_polling_through_rate_limits(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    n = {"c": 0}
+    BATCH = {"batch_id": "b1", "status": "done", "done": True, "counts": {}, "items": []}
+
+    def h(req):
+        n["c"] += 1
+        if n["c"] <= 2:
+            return httpx.Response(429, json={"detail": "busy"})
+        return httpx.Response(200, json=BATCH)
+    assert make(h, max_retries=0).wait_batch("b1", poll_interval=0).done
+    assert n["c"] == 3
 
 
 def test_connect_error_retried_then_transport_error(monkeypatch):

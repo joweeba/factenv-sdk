@@ -4,6 +4,7 @@
   factenv-driver --examples ../../examples                     # also grade real builds and compare with expected.json
   factenv-driver --admin-token-env FACTENV_ADMIN_TOKEN         # also check that client tokens can't reach admin routes
   factenv-driver --load 8                                      # also grade 8 builds concurrently and report latency
+                                                               # (the service allows 10 requests in flight per token)
   factenv-driver --json report.json                            # machine-readable report
 
 Every check is read-only apart from grading the driver's own small synthetic builds (and the example builds you point

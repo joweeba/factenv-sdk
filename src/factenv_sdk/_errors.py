@@ -39,6 +39,12 @@ class PayloadTooLargeError(APIError):
     """413: the archive exceeds the server's upload limit."""
 
 
+class RateLimitError(APIError):
+    """429: too many of your requests are in flight at once (the server allows 10 per token), and no slot freed up
+    within the call's timeout. Nothing was done, so the call is safe to repeat. The client already retried it after
+    each Retry-After until the timeout ran out (or did not retry, with max_retries=0)."""
+
+
 class ServerError(APIError):
     """5xx: the service (or its reverse proxy) failed. 503 on generation routes means generation is disabled."""
 
@@ -53,7 +59,8 @@ class GradingTimeout(FactEnvError):
 
 def from_status(status: int, detail: Any, method: str, path: str) -> APIError:
     cls = {400: BadRequestError, 401: AuthenticationError, 403: PermissionDeniedError, 404: NotFoundError,
-           413: PayloadTooLargeError, 422: BadRequestError}.get(status)
+           413: PayloadTooLargeError, 422: BadRequestError,
+           429: RateLimitError}.get(status)
     if cls is None:
         cls = ServerError if status >= 500 else APIError
     return cls(status, detail, method, path)
